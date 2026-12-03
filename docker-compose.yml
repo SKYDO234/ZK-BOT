@@ -1,0 +1,34 @@
+# ZK BOT CLOUD — single-host deployment.
+#
+#   cp .env.example .env && sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env
+#   docker compose up -d --build
+#
+# The panel mount of /var/run/docker.sock is required to manage containers.
+# That grants the panel host-equivalent privileges: only run trusted panel code,
+# and never mount the socket into bot containers (the runtime never does).
+services:
+  panel:
+    build: .
+    image: zkbotcloud/panel:1.0.0
+    container_name: zkbot-panel
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /data/zkbot.db
+      DATA_DIR: /data/bots
+      RUNTIME_MODE: docker
+    volumes:
+      - zkbot-data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>r.json()).then(h=>process.exit(h.status==='ok'?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+
+volumes:
+  zkbot-data:
