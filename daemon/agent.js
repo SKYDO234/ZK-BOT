@@ -388,6 +388,7 @@ class NodeAgent {
     let child = null;
     let timer = null;
     const seen = new Set();
+    let waitedForContainer = false;
     const emit = (b) => { if (!stopped) { try { onChunk(b.toString()); } catch (_) {} } };
     const finish = (reason) => {
       if (stopped) return;
@@ -400,11 +401,15 @@ class NodeAgent {
       if (stopped) return;
       const info = await this.inspect(botId).catch(() => null);
       // Wait until the panel creates the container.
-      if (!info) { timer = setTimeout(tick, 1000); return; }
+      if (!info) { waitedForContainer = true; timer = setTimeout(tick, 1000); return; }
       // Follow this container once; after it exits, wait for the replacement.
       if (seen.has(info.id) && !info.running) { timer = setTimeout(tick, 1200); return; }
+      // A container created while we were waiting (or a replacement after a
+      // restart) is new output: replay its start. An already-running container
+      // is followed from the current position because history was replayed.
+      const followTail = waitedForContainer || seen.size > 0 ? Math.max(tail, 200) : tail;
       seen.add(info.id);
-      const proc = spawn('docker', ['logs', '-f', '--tail', String(tail), this.name(botId)], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const proc = spawn('docker', ['logs', '-f', '--tail', String(followTail), this.name(botId)], { stdio: ['ignore', 'pipe', 'pipe'] });
       child = proc;
       const filter = (b) => {
         const text = b.toString();
@@ -756,6 +761,7 @@ class ProcessAgent extends NodeAgent {
     let rec = null;
     let listener = null;
     let timer = null;
+    const streamStartedAt = Date.now();
     const attach = () => {
       if (stopped) return;
       const current = this.procs.get(Number(botId));
@@ -771,16 +777,7 @@ class ProcessAgent extends NodeAgent {
         const file = rec.logFile || this.botLogFile(botId);
         let size = 0;
         try { size = fs.statSync(file).size; } catch (_) {}
-        if (size > 0) {
-          try {
-            const start = Math.max(0, size - 16 * 1024);
-            const fd = fs.openSync(file, 'r');
-            const buf = Buffer.alloc(size - start);
-            fs.readSync(fd, buf, 0, buf.length, start);
-            fs.closeSync(fd);
-            onChunk(buf.toString());
-          } catch (_) {}
-        }
+        // The panel already delivered persisted history; only follow new bytes.
         followPos = size;
         if (followTimer) clearInterval(followTimer);
         followTimer = setInterval(() => {
@@ -796,8 +793,11 @@ class ProcessAgent extends NodeAgent {
             try { onChunk(buf.toString()); } catch (_) {}
           } catch (_) {}
         }, 700);
-      } else {
-        const initial = rec.logs.slice(-tail).join('');
+      } else if (tail > 0 || rec.startedAt >= streamStartedAt - 500) {
+        // Output from a process that started after this stream (deploy/restart)
+        // is new and must be replayed; an already-running process is followed
+        // from now because the panel replayed its history.
+        const initial = rec.logs.slice(-Math.max(tail, 200)).join('');
         if (initial) { try { onChunk(initial); } catch (_) {} }
       }
       timer = setTimeout(attach, 1000);

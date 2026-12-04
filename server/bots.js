@@ -541,8 +541,16 @@ class BotService {
       // overlap (not every repeated line) so periodic captures append only new
       // output while still keeping genuinely repeated log lines.
       const strip = (l) => l.replace(/^\[[^\]]+\]\s?/, '');
-      const existing = (this.consoleBuffers.get(bot.id) || []).map(strip)
+      let existing = (this.consoleBuffers.get(bot.id) || []).map(strip)
         .filter(l => l && !l.startsWith('[zk]'));
+      if (!existing.length) {
+        // A fresh panel process has an empty in-memory buffer; continue from the
+        // persisted log so a restart does not append the whole tail again.
+        try {
+          const persisted = fs.readFileSync(path.join(this.logDir, `${bot.id}.log`), 'utf8');
+          existing = persisted.split('\n').slice(-600).map(strip).filter(l => l && !l.startsWith('[zk]'));
+        } catch (_) {}
+      }
       const incoming = text.split('\n').map(l => l.trimEnd()).filter(Boolean);
       let overlap = 0;
       const max = Math.min(existing.length, incoming.length, 400);

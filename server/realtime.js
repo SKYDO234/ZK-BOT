@@ -111,7 +111,7 @@ class RealtimeHub {
   }
 
   /* --------------------------------------------------------- console -- */
-  onConsoleSocket(ws, user, url) {
+  async onConsoleSocket(ws, user, url) {
     const botId = Number(url.searchParams.get('botId'));
     const bot = one(this.db, 'SELECT * FROM bots WHERE id=?', [botId]);
     if (!bot || (user.role !== 'admin' && bot.user_id !== user.id)) {
@@ -133,12 +133,17 @@ class RealtimeHub {
       nodeState,
       serverTime: Date.now(),
     });
-    // Resync: replay the persisted tail so the terminal is never empty or spinning.
-    const persisted = this.bots.bufferLogs(botId, 300);
-    sendSafe(ws, { type: 'history', lines: persisted });
-
-    if (nodeState === 'online') this.startStream(botId, bot.node_id);
-    else sendSafe(ws, { type: 'status', connected: false, reason: 'Node offline — console will reconnect automatically when the node returns.' });
+    // Resync: pull the container tail into the persisted log first, then replay
+    // it once. The stream itself starts at the current position (tail 0), so the
+    // terminal never shows the same startup lines twice.
+    if (nodeState === 'online') {
+      await this.bots.captureNodeLogs(bot, { tail: 200 }).catch(() => {});
+      sendSafe(ws, { type: 'history', lines: this.bots.bufferLogs(botId, 300) });
+      this.startStream(botId, bot.node_id, { tail: 0 });
+    } else {
+      sendSafe(ws, { type: 'history', lines: this.bots.bufferLogs(botId, 300) });
+      sendSafe(ws, { type: 'status', connected: false, reason: 'Node offline — console will reconnect automatically when the node returns.' });
+    }
 
     ws.on('message', async (raw) => {
       let msg;
@@ -150,7 +155,7 @@ class RealtimeHub {
         if (fresh) {
           const state = this.nodes.getState(fresh.node_id);
           sendSafe(ws, { type: 'status', connected: state === 'online', botStatus: fresh.status, nodeState: state });
-          if (state === 'online') this.startStream(botId, fresh.node_id);
+          if (state === 'online') this.startStream(botId, fresh.node_id, { tail: 0 });
         }
         return;
       }
@@ -180,14 +185,14 @@ class RealtimeHub {
     ws.on('error', cleanup);
   }
 
-  startStream(botId, nodeId) {
+  startStream(botId, nodeId, { tail = 0 } = {}) {
     const existing = this.streamers.get(botId);
     if (existing && existing.nodeId === nodeId) return;
     if (existing) this.stopStream(botId);
     const bot = one(this.db, 'SELECT * FROM bots WHERE id=?', [botId]);
     if (!bot) return;
     const session = this.nodes.streamLogs(nodeId, botId, {
-      tail: 120,
+      tail,
       onChunk: (chunk) => {
         const stamped = this.bots.recordOutput(botId, chunk);
         this.sendToConsole(botId, { type: 'log', chunk: stamped });
