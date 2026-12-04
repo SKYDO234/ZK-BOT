@@ -194,7 +194,7 @@ npm install
 cp .env.example .env
 node scripts/seed.js            # migrations + local node (+ admin if missing)
 npm run dev                     # node --watch server/index.js
-npm test                        # unit + integration + daemon gateway tests
+npm test                        # unit, integration, daemon and SPA render tests
 ```
 
 Useful scripts: `scripts/dev.sh` (dev server with a fresh temp DB), `scripts/prod.sh`
@@ -231,6 +231,9 @@ tests/                       node:test suites
 |---|---|
 | Panel not reachable | `curl localhost:3000/api/health`; logs in `data/logs/panel.log` |
 | Bot stuck at *starting* | `docker ps -a`; console output; deployment log for the real error |
+| `Cannot find module '/app/index.js'` | The workspace is empty or the startup command points at a missing file. The panel now refuses to start such a bot and shows what to fix — upload/deploy the files, then correct the startup command if needed |
+| Console shows *stream paused* / *idle* | No container is running yet. Deploy or start the bot; the terminal attaches automatically as soon as it exists |
+| Bot says *crash loop detected* | The container exited 3 times in 10 minutes, so automatic restart was paused to protect the node. Fix the error in the console, then start it again |
 | Container exits immediately | Startup command, missing dependencies, console output for the traceback |
 | Node stays offline | `daemon.log` diagnostics (DNS/TLS), panel URL reachable from the node, port visibility |
 | `permission denied` on Docker | `sudo usermod -aG docker $USER`, then re-login |

@@ -198,7 +198,11 @@ class RealtimeHub {
         const live = this.sessions.get(botId);
         if (live && live.size) {
           const state = this.nodes.getState(nodeId);
-          this.sendToConsole(botId, { type: 'status', connected: false, reason: reason || (state !== 'online' ? 'Node offline' : 'Log stream ended') });
+          const offline = state !== 'online';
+          this.sendToConsole(botId, {
+            type: 'status', connected: false, idle: !offline,
+            reason: reason || (offline ? 'Node offline' : 'stream paused'),
+          });
         }
       },
     });
@@ -221,7 +225,18 @@ class RealtimeHub {
   relayLogEnd(botId) {
     const id = Number(botId);
     this.streamers.delete(id);
-    this.sendToConsole(id, { type: 'status', connected: false, reason: 'Log stream ended' });
+    this.sendToConsole(id, { type: 'status', connected: false, idle: true, reason: 'stream paused' });
+  }
+
+  /** Push a lifecycle status into an open terminal (idle / live / crashed). */
+  consoleStatus(botId, status) {
+    const id = Number(botId);
+    if (status === 'running') return this.sendToConsole(id, { type: 'status', connected: true, reason: 'live' });
+    const idleReasons = { stopped: 'stopped', error: 'needs attention', crashed: 'crashed', starting: 'starting', unknown: 'node unreachable' };
+    this.sendToConsole(id, {
+      type: 'status', connected: false, idle: status !== 'unknown',
+      reason: idleReasons[status] || status,
+    });
   }
 
   sendToConsole(botId, payload) {
@@ -238,6 +253,11 @@ class RealtimeHub {
     const bot = one(this.db, 'SELECT * FROM bots WHERE id=?', [Number(botId)]);
     if (!bot) return;
     if (this.nodes.getState(bot.node_id) !== 'online') return;
+    const current = this.streamers.get(Number(botId));
+    // The daemon stream now survives container re-creation, so an existing
+    // streamer for the same node is reused instead of being torn down on every
+    // status transition (which used to spam "No such container" errors).
+    if (current && Number(current.nodeId) === Number(bot.node_id)) return;
     this.stopStream(Number(botId));
     this.startStream(Number(botId), bot.node_id);
   }

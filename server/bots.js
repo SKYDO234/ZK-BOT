@@ -59,7 +59,8 @@ class BotService {
     this.notifier = notifier;
     this.onEvent = () => {};
     this.consoleBuffers = new Map();  // botId -> [{t, line}]
-    this.restartState = new Map();    // botId -> {attempts, nextAt}
+    this.restartState = new Map();
+    this.crashHistory = new Map();    // botId -> [crash timestamps]
     this.loopTimers = [];
     this.logDir = path.join(config.logsDir, 'bots');
     this.snapshotDir = path.join(config.root, 'data', 'snapshots');
@@ -162,6 +163,9 @@ class BotService {
       input.repoUrl || null, input.branch || 'main', input.githubToken || null,
       startup, limits.cpu, limits.ram, limits.disk, input.autoRestart === false ? 0 : 1, require('crypto').randomBytes(16).toString('hex')]);
     const bot = one(this.db, 'SELECT * FROM bots WHERE rowid=last_insert_rowid()');
+    // SQLite reuses ids after a delete; never expose a previous bot's logs.
+    try { fs.rmSync(path.join(this.logDir, `${bot.id}.log`), { force: true }); } catch (_) {}
+    this.consoleBuffers.delete(bot.id);
     const env = Array.isArray(input.env) ? input.env : [];
     for (const item of env) {
       if (!item || !item.key) continue;
@@ -223,9 +227,41 @@ class BotService {
   }
 
   /* ------------------------------------------------------- lifecycle -- */
+  /**
+   * Refuse to start a bot whose workspace has no files, and fill in a detected
+   * startup command when the user left it on auto. This prevents the
+   * "Cannot find module /app/index.js" crash loop entirely.
+   */
+  async ensureWorkspaceReady(bot) {
+    let listing;
+    try {
+      listing = await this.nodes.call(bot.node_id, 'fs:op', { op: 'list', botId: bot.id, path: '' }, { timeout: 20000 });
+    } catch (e) {
+      throw Object.assign(new Error(`Could not read the bot workspace on its node: ${e.message}`), { status: 503 });
+    }
+    const ignored = new Set(['.zkbot.env', '.zkbot.pid', '.zkbot-data', '.DS_Store', '__MACOSX']);
+    const entries = (listing && listing.entries ? listing.entries : []).filter(e => !ignored.has(e.name));
+    if (!entries.length) {
+      throw Object.assign(new Error('The bot workspace is empty. Upload a ZIP archive or deploy from GitHub, then start it.'), { status: 400, code: 'EMPTY_WORKSPACE' });
+    }
+    if (!bot.startup_command || ['auto', 'auto-detect'].includes(String(bot.startup_command).trim())) {
+      const detected = await this.detectStartupViaNode(bot);
+      run(this.db, 'UPDATE bots SET startup_command=? WHERE id=?', [detected, bot.id]);
+      bot.startup_command = detected;
+    }
+    return entries;
+  }
+
   async start(bot, { viaRestart = false } = {}) {
     const nodeState = this.nodes.getState(bot.node_id);
     if (nodeState === 'offline' || nodeState === 'disabled') throw Object.assign(new Error('Bot node is offline or disabled'), { status: 503 });
+    try {
+      await this.ensureWorkspaceReady(bot);
+    } catch (e) {
+      this.setStatus(bot.id, 'error', { last_error: String(e.message).slice(0, 500) });
+      this.appendLog(bot.id, `[zk] start blocked: ${e.message}`);
+      throw Object.assign(new Error(e.message), { status: e.status || 400, code: e.code });
+    }
     this.setStatus(bot.id, 'starting', { last_error: null });
     try {
       const provision = await this.nodes.call(bot.node_id, 'provision', {
@@ -234,6 +270,7 @@ class BotService {
       run(this.db, `UPDATE bots SET container_id=?, last_started_at=datetime('now'), updated_at=datetime('now') WHERE id=?`,
         [provision.containerId || null, bot.id]);
       this.restartState.delete(bot.id);
+      if (!viaRestart) this.crashHistory.delete(bot.id);
       this.appendLog(bot.id, `[zk] container started (${provision.containerId || 'n/a'})`);
       this.emit('bot:status', { botId: bot.id, status: 'starting' });
       this.notifier.event('bot_online', {
@@ -244,12 +281,15 @@ class BotService {
       return { status: 'starting' };
     } catch (e) {
       this.setStatus(bot.id, 'error', { last_error: String(e.message).slice(0, 500) });
-      throw Object.assign(new Error(String(e.message)), { status: 500 });
+      this.appendLog(bot.id, `[zk] start failed: ${e.message}`);
+      throw Object.assign(new Error(String(e.message)), { status: e.status || 500, code: e.code });
     }
   }
 
   async stop(bot) {
     this.restartState.delete(bot.id);
+    this.crashHistory.delete(bot.id);
+    await this.captureNodeLogs(bot, { tail: 200 });
     try { await this.nodes.call(bot.node_id, 'stop', { botId: bot.id }, { timeout: 60000 }); }
     catch (e) { log.warn(`stop ${bot.id}: ${e.message}`); }
     run(this.db, `UPDATE bots SET status='stopped', uptime_seconds=0, last_stopped_at=datetime('now'), updated_at=datetime('now') WHERE id=?`, [bot.id]);
@@ -261,6 +301,8 @@ class BotService {
 
   async restart(bot, { viaSchedule = false } = {}) {
     this.restartState.delete(bot.id);
+    this.crashHistory.delete(bot.id);
+    await this.captureNodeLogs(bot, { tail: 200 });
     this.setStatus(bot.id, 'starting');
     try {
       await this.nodes.call(bot.node_id, 'restart', { bot: this.wire(bot), botId: bot.id, env: this.envMap(bot.id) }, { timeout: 120000 });
@@ -274,13 +316,15 @@ class BotService {
       try { return await this.start(bot, { viaRestart: true }); }
       catch (e2) {
         this.setStatus(bot.id, 'error', { last_error: e2.message.slice(0, 500) });
-        throw Object.assign(new Error(e2.message), { status: 500 });
+        throw Object.assign(new Error(e2.message), { status: e2.status || 500, code: e2.code });
       }
     }
   }
 
   async kill(bot) {
     this.restartState.delete(bot.id);
+    this.crashHistory.delete(bot.id);
+    await this.captureNodeLogs(bot, { tail: 200 });
     await this.nodes.call(bot.node_id, 'kill', { botId: bot.id }, { timeout: 60000 }).catch(e => log.warn(`kill ${bot.id}: ${e.message}`));
     run(this.db, `UPDATE bots SET status='stopped', container_id=NULL, uptime_seconds=0, last_stopped_at=datetime('now'), updated_at=datetime('now') WHERE id=?`, [bot.id]);
     this.appendLog(bot.id, '[zk] container killed and removed');
@@ -330,6 +374,7 @@ class BotService {
       }
       // Container is not running.
       if (bot.status === 'running' || bot.status === 'starting') {
+        await this.captureNodeLogs(bot, { tail: 400 });
         const wasCrash = info && info.exitCode !== 0;
         run(this.db, `UPDATE bots SET status='crashed', crash_count=crash_count+1, uptime_seconds=0,
           last_error=?, updated_at=datetime('now') WHERE id=?`,
@@ -344,7 +389,25 @@ class BotService {
         if (info && info.oomKilled) {
           this.notifier.event('resource_threshold', { userId: bot.user_id, title: `${bot.name} hit its memory limit`, description: `The container was OOM-killed at ${bot.ram_limit} MB.` });
         }
-        if (BotService.crashShouldRestart(bot)) this.scheduleRestart(bot.id);
+        if (BotService.crashShouldRestart(bot)) {
+          const now = Date.now();
+          const history = (this.crashHistory.get(bot.id) || []).filter(t => now - t < 10 * 60 * 1000);
+          history.push(now);
+          this.crashHistory.set(bot.id, history);
+          if (history.length >= 3) {
+            this.setStatus(bot.id, 'error', {
+              last_error: `Crash loop detected: the container exited ${history.length} times in ${Math.max(1, Math.round((now - history[0]) / 60000))} minutes. Automatic restart was paused — check the console, fix the startup command or files, then start the bot manually.`,
+            });
+            this.appendLog(bot.id, '[zk] crash loop detected — automatic restart paused');
+            this.notifier.event('bot_crash', {
+              userId: bot.user_id, title: `${bot.name} is crash looping`,
+              description: 'The container keeps exiting. Automatic restart was paused to protect the node.',
+              fields: [{ name: 'Bot', value: bot.name }, { name: 'Exits', value: String(history.length) }],
+            });
+          } else {
+            this.scheduleRestart(bot.id);
+          }
+        }
       } else if (bot.status === 'unknown') {
         // The node is back but the container is gone: reflect reality instead of
         // leaving the bot stuck in the indeterminate state.
@@ -459,6 +522,20 @@ class BotService {
     try { fs.appendFileSync(path.join(this.logDir, `${botId}.log`), stamped + '\n'); } catch (_) {}
   }
 
+  /** Pull the container's tail into the persisted log (deduplicated), so crash
+      output survives container re-creation even when no console was open. */
+  async captureNodeLogs(bot, { tail = 400 } = {}) {
+    if (!bot || !bot.node_id || this.nodes.getState(bot.node_id) !== 'online') return;
+    try {
+      const res = await this.nodes.call(bot.node_id, 'logs', { botId: bot.id, tail }, { timeout: 15000 });
+      const text = String((res && res.logs) || '').replace(/\r/g, '');
+      if (!text.trim()) return;
+      const seen = new Set((this.consoleBuffers.get(bot.id) || []).map(l => l.replace(/^\[[^\]]+\]\s?/, '')));
+      const fresh = text.split('\n').filter(Boolean).filter(l => !seen.has(l));
+      for (const line of fresh.slice(-tail)) this.appendLog(bot.id, line);
+    } catch (_) { /* best effort */ }
+  }
+
   /** Stamp, buffer and persist a raw console chunk. Returns the stamped text. */
   recordOutput(botId, text) {
     const stamp = new Date().toISOString();
@@ -537,11 +614,16 @@ class BotService {
         if (!zipPath) throw new Error('No archive provided');
         const tmp = await files.tempDir('zkzip');
         await files.extractZip(zipPath, tmp);
+        // Archives usually contain one project folder (or __MACOSX junk). Upload
+        // the project itself so the startup command matches the workspace root.
+        let sourceRoot = tmp;
+        const top = (await fsp.readdir(tmp, { withFileTypes: true })).filter(e => !['__MACOSX', '.DS_Store'].includes(e.name));
+        if (top.length === 1 && top[0].isDirectory()) sourceRoot = path.join(tmp, top[0].name);
         append('Archive extracted, uploading files to node...');
-        const entries = await this.listFilesRecursive(tmp);
+        const entries = (await this.listFilesRecursive(sourceRoot)).filter(rel => !rel.split('/').some(p => ['__MACOSX', '.DS_Store'].includes(p)));
         if (!entries.length) throw new Error('The uploaded archive is empty');
         for (const rel of entries) {
-          await files.uploadFile(this.nodes, bot.node_id, bot.id, rel, await fsp.readFile(path.join(tmp, rel)), (pct) => {
+          await files.uploadFile(this.nodes, bot.node_id, bot.id, rel, await fsp.readFile(path.join(sourceRoot, rel)), (pct) => {
             if (pct === 100) append(`uploaded ${rel}`);
           });
         }
@@ -555,6 +637,7 @@ class BotService {
       } else {
         append('Using existing workspace files.');
       }
+      await this.captureNodeLogs(this.get(bot.id), { tail: 200 });
       append('Provisioning container...');
       const fresh = this.get(bot.id);
       const provision = await this.nodes.call(bot.node_id, 'provision', {
@@ -728,6 +811,7 @@ class BotService {
 
   /* --------------------------------------------------------- delete --- */
   async remove(bot) {
+    await this.captureNodeLogs(bot, { tail: 200 });
     await this.nodes.call(bot.node_id, 'kill', { botId: bot.id }, { timeout: 60000 }).catch(() => {});
     const backups = q(this.db, 'SELECT * FROM backups WHERE bot_id=?', [bot.id]);
     for (const b of backups) { try { fs.unlinkSync(b.path); } catch (_) {} }
@@ -735,6 +819,7 @@ class BotService {
     await fsp.rm(snaps, { recursive: true, force: true }).catch(() => {});
     run(this.db, 'DELETE FROM bots WHERE id=?', [bot.id]);
     this.consoleBuffers.delete(bot.id);
+    try { fs.rmSync(path.join(this.logDir, `${bot.id}.log`), { force: true }); } catch (_) {}
     this.emit('bot:deleted', { botId: bot.id });
     return { ok: true };
   }

@@ -46,9 +46,9 @@ export async function render(container, params, ctx) {
           <span class="badge">${esc(b.runtime === 'python' ? 'Python' : 'Node.js')} ${esc(b.runtimeVersion)}</span>
           <span class="badge mono">#${b.id}</span>
         </div>
-        <p style="margin-top:6px">
+        <p class="bot-meta" style="margin-top:6px">
           ${b.node ? `on <b style="color:var(--text-dim);font-weight:500">${esc(b.node.name)}</b> · ` : ''}
-          ${b.status === 'running' ? `up ${esc(fmtDuration(d.uptime || b.uptime))}` : esc(b.status === 'error' ? (b.lastError || 'error') : 'not running')}
+          <span class="${b.status === 'crashed' || b.status === 'error' ? 'text-danger' : ''}">${esc(botStatusText(b, d))}</span>
           · ${b.limits.cpu}% CPU · ${fmtMB(b.limits.ram)} RAM
         </p>
       </div>
@@ -63,20 +63,78 @@ export async function render(container, params, ctx) {
   const actionButtons = (b, nodeState, hasNode) => {
     const offline = !hasNode || nodeState === 'offline' || nodeState === 'disabled';
     const running = ['running', 'starting'].includes(b.status);
+    const starting = b.status === 'starting';
     return `${running
       ? `<button class="btn" data-act="stop" ${offline ? 'disabled' : ''}>${icon('stop')}Stop</button>
-         <button class="btn" data-act="restart" ${offline ? 'disabled' : ''}>${icon('refresh')}Restart</button>`
+         <button class="btn" data-act="restart" ${offline || starting ? 'disabled' : ''}>${icon('refresh')}Restart</button>`
       : `<button class="btn primary" data-act="start" ${offline ? 'disabled' : ''}>${icon('play')}Start</button>`}
-      <button class="btn" data-act="redeploy" ${offline ? 'disabled' : ''} title="Re-run deployment">${icon('rocket')}Redeploy</button>`;
+      <button class="btn" data-act="redeploy" ${offline ? 'disabled' : ''} title="Deploy the current files or repository again">${icon('rocket')}Redeploy</button>`;
   };
 
   const tabsBar = (b) => `<div class="tabs" style="margin-bottom:16px">
       ${TABS.map(([key, label, ic]) => `<a class="tab ${tab === key ? 'active' : ''}" href="/bots/${b.id}${key === 'overview' ? '' : '/' + key}" data-link>${icon(ic)}${label}</a>`).join('')}
     </div>`;
 
-  const drawShell = () => {
-    shell.innerHTML = `${header(bot, detail)}${tabsBar(bot)}<div id="tab-content"></div>`;
+  const botStatusText = (b, d) => {
+    if (b.status === 'running') return `running · up ${fmtDuration(d.uptime || b.uptime)}`;
+    if (b.status === 'starting') return 'starting';
+    if (b.status === 'crashed') return 'crashed — automatic restart is scheduled';
+    if (b.status === 'error') return 'needs attention';
+    if (b.status === 'unknown') return 'node unreachable';
+    return 'stopped';
+  };
+
+  const errorHint = (message) => {
+    const m = String(message || '');
+    if (/Cannot find module|MODULE_NOT_FOUND|workspace is empty|startup command.*not in the workspace/i.test(m)) {
+      return 'Upload your project files (or connect the right repository), then set the startup command to the file that exists.';
+    }
+    if (/ENOENT|no such file|not found/i.test(m)) return 'A file the bot needs is missing from the workspace.';
+    if (/out of memory|OOM|memory limit/i.test(m)) return 'Increase the memory limit and redeploy.';
+    if (/permission denied/i.test(m)) return 'Check the file permissions in the workspace.';
+    return 'Check the console output for the exact error, fix it, then redeploy.';
+  };
+
+  const alertBanner = (b) => {
+    if (!b.lastError || !['error', 'crashed'].includes(b.status)) return '';
+    return `<div class="notice danger bot-alert">${icon('alert')}
+      <div class="grow">
+        <b>${b.status === 'crashed' ? 'The bot container crashed' : 'This bot could not start'}</b>
+        <div class="bot-alert-msg">${esc(b.lastError)}</div>
+        <div class="tiny faint" style="margin-top:4px">${esc(errorHint(b.lastError))}</div>
+        <div class="bot-alert-actions">
+          <a class="btn sm" href="/bots/${b.id}/console" data-link>${icon('terminal')}Console</a>
+          <a class="btn sm" href="/bots/${b.id}/files" data-link>${icon('folder')}Files</a>
+          <a class="btn sm" href="/bots/${b.id}/deployments" data-link>${icon('rocket')}Deployments</a>
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const workspaceBanner = (b, d) => {
+    if (!d.workspace || !d.workspace.empty) return '';
+    return `<div class="notice warn bot-alert">${icon('folder')}
+      <div class="grow">
+        <b>The workspace is empty</b>
+        <div class="bot-alert-msg" style="font-family:inherit;color:var(--text-dim)">Upload your bot files or deploy the repository before starting it — otherwise the container exits with “Cannot find module”.</div>
+        <div class="bot-alert-actions">
+          <a class="btn sm" href="/bots/${b.id}/deployments" data-link>${icon('rocket')}Upload / deploy</a>
+          <a class="btn sm" href="/bots/${b.id}/files" data-link>${icon('folder')}Files</a>
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const renderHead = () => {
+    const head = shell.querySelector('#bot-head');
+    if (!head) return;
+    head.innerHTML = `${header(bot, detail)}${workspaceBanner(bot, detail)}${alertBanner(bot)}${tabsBar(bot)}`;
     bindHeader();
+  };
+
+  const drawShell = () => {
+    shell.innerHTML = `<div id="bot-head"></div><div id="tab-content"></div>`;
+    renderHead();
   };
 
   const bindHeader = () => {
@@ -89,18 +147,19 @@ export async function render(container, params, ctx) {
         btn.disabled = true;
         try {
           if (act === 'redeploy') {
-            if (bot.sourceType === 'github') {
-              toast('Deployment queued.', 'info');
-              ctx.navigate(`/bots/${bot.id}/deployments`);
-            } else {
-              ctx.navigate(`/bots/${bot.id}/deployments`);
-            }
+            const res = await api(`/bots/${bot.id}/deploy`, { method: 'POST' });
+            toast(`Deployment #${res.deploymentId} started.`, 'success');
+            ctx.navigate(`/bots/${bot.id}/deployments`);
             return;
           }
           await api(`/bots/${bot.id}/actions/${act}`, { method: 'POST' });
           toast(`${label[0].toUpperCase() + label.slice(1)} requested.`, 'success');
-          await refresh({ keepTab: true });
-        } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
+          await refresh({ headOnly: preserveTab() });
+        } catch (e) {
+          toast(e.message, 'error');
+          btn.disabled = false;
+          await refresh({ headOnly: true });
+        }
       };
     });
     const more = shell.querySelector('#more-btn');
@@ -121,7 +180,7 @@ export async function render(container, params, ctx) {
       menu.querySelector('[data-m="kill"]').onclick = async () => {
         menu.remove();
         if (!(await confirmDialog({ title: 'Kill container?', message: 'The container is removed immediately with SIGKILL. Files stay intact.', confirmLabel: 'Kill container', danger: true }))) return;
-        try { await api(`/bots/${bot.id}/actions/kill`, { method: 'POST' }); toast('Container killed.', 'success'); await refresh({ keepTab: true }); }
+        try { await api(`/bots/${bot.id}/actions/kill`, { method: 'POST' }); toast('Container killed.', 'success'); await refresh({ headOnly: true }); }
         catch (err) { toast(err.message, 'error'); }
       };
       menu.querySelector('[data-m="delete"]').onclick = async () => {
@@ -154,28 +213,25 @@ export async function render(container, params, ctx) {
     }
   }
 
-  async function refresh({ keepTab = false } = {}) {
+  async function refresh({ headOnly = false } = {}) {
     try {
       detail = await api(`/bots/${botId}`);
       bot = detail.bot;
       ctx.setTitle(bot.name, ['Bots', bot.name]);
     } catch (_) { return; }
-    const activeTabEl = shell.querySelector('.tabs');
-    // Re-render header + tabs only, then the current tab content.
-    const newHead = document.createElement('div');
-    newHead.innerHTML = `${header(bot, detail)}${tabsBar(bot)}`;
-    const old = shell.firstElementChild;
-    shell.innerHTML = `${newHead.innerHTML}<div id="tab-content"></div>`;
-    bindHeader();
-    await loadTab();
-    if (keepTab) { /* tab preserved */ }
+    // Always re-render header + banners. Only rebuild the tab when asked, so
+    // live status events never tear down the console socket or file editor.
+    renderHead();
+    if (!headOnly) await loadTab();
   }
+
+  const preserveTab = () => ['console', 'files', 'env'].includes(tab);
 
   drawShell();
   await loadTab();
 
   const offs = [
-    on('bot:status', (d) => { if (Number(d.botId) === botId) refresh(); }),
+    on('bot:status', (d) => { if (Number(d.botId) === botId) refresh({ headOnly: preserveTab() }); }),
     on('deployment:finished', (d) => { if (Number(d.botId) === botId && tab !== 'console') refresh(); }),
   ];
   return () => { if (tabCleanup) try { tabCleanup(); } catch (_) {} ; offs.forEach(o => o()); };
@@ -203,7 +259,6 @@ async function overviewTab(host, bot, ctx, refresh) {
         <div class="foot">${b.lastStartedAt ? 'started ' + esc(timeAgo(b.lastStartedAt)) : 'not started yet'}</div></div>
     </div>
 
-    ${b.status === 'error' || b.status === 'crashed' ? `<div class="notice danger" style="margin-top:14px">${icon('alert')}<div><b>This bot needs attention.</b> ${esc(b.lastError || 'The container is not running.')} <a href="/bots/${b.id}/console" data-link>Open the console</a> to see the last output.</div></div>` : ''}
     ${b.status === 'unknown' ? `<div class="notice warn" style="margin-top:14px">${icon('alert')}<div><b>Node unreachable.</b> The bot's node is offline, so live status is unavailable. It will reconcile automatically when the node reconnects.</div></div>` : ''}
 
     <div class="grid side" style="margin-top:14px">
@@ -237,6 +292,7 @@ async function overviewTab(host, bot, ctx, refresh) {
               <dt>Source</dt><dd>${esc(b.sourceType === 'github' ? 'GitHub' : 'ZIP archive')}</dd>
               <dt>Startup</dt><dd><code>${esc(b.startupCommand || 'auto-detect')}</code></dd>
               <dt>Auto restart</dt><dd>${b.autoRestart ? 'Enabled' : 'Disabled'}</dd>
+              <dt>Workspace</dt><dd>${d.workspace ? (d.workspace.empty ? '<span class="text-danger">empty</span>' : `${d.workspace.fileCount} item${d.workspace.fileCount === 1 ? '' : 's'} in root`) : '—'}</dd>
               <dt>Container</dt><dd class="mono tiny">${esc(b.containerId || 'not created')}</dd>
               <dt>Crashes</dt><dd>${b.crashCount}</dd>
               <dt>Created</dt><dd>${esc(fmtDate(b.createdAt))}</dd>
@@ -294,7 +350,8 @@ async function consoleTab(host, bot, ctx, refresh) {
         <div class="terminal-bar">
           <span class="dots"><i></i><i></i><i></i></span>
           <span class="mono">${esc(bot.name)}</span>
-          <span class="faint">·</span><span id="console-state">connecting…</span>
+          <span class="faint desk-only">·</span>
+          <span class="mono tiny faint desk-only" id="console-state">connecting…</span>
           <span class="live" id="console-live"><i class="dot starting"></i><span>connecting</span></span>
         </div>
         <div class="filter-bar">
@@ -322,7 +379,7 @@ async function consoleTab(host, bot, ctx, refresh) {
               <dt>Container</dt><dd class="mono tiny">${esc(bot.containerId || '—')}</dd>
             </dl>
             <div class="divider"></div>
-            <div class="tiny faint">Console output is streamed from the container over WebSockets and also persisted to disk. Reconnecting replays the buffered tail.</div>
+            <div class="tiny faint">Output is streamed over WebSocket and persisted to disk. Reconnecting replays the buffered tail.</div>
           </div>
         </div>
         <div class="card">
@@ -350,10 +407,10 @@ async function consoleTab(host, bot, ctx, refresh) {
   let filter = '';
   let connected = false;
 
-  const setLive = (on, text) => {
+  const setLive = (on, text, kind = on ? 'online' : 'idle') => {
     connected = on;
-    liveEl.innerHTML = `<i class="dot ${on ? 'online' : 'offline'}"></i><span>${esc(text)}</span>`;
-    stateEl.textContent = text;
+    liveEl.innerHTML = `<i class="dot ${kind === 'live' ? 'online' : kind === 'error' ? 'offline' : 'starting'}"></i><span>${esc(text)}</span>`;
+    stateEl.textContent = `${bot.runtime} ${bot.runtimeVersion} · ${bot.node ? bot.node.name : 'node'}`;
   };
 
   const escLine = (line) => {
@@ -379,9 +436,19 @@ async function consoleTab(host, bot, ctx, refresh) {
     return `<span class="ln ${cls}">${text}</span>`;
   };
 
+  const emptyConsole = () => `<div class="terminal-empty">
+      ${icon('terminal')}
+      <b>No output yet</b>
+      <p>Deploy your bot files and start it. Output from the container appears here within a second.</p>
+      <div class="actions">
+        <a class="btn sm" href="/bots/${bot.id}/deployments" data-link>${icon('rocket')}Deployments</a>
+        <a class="btn sm" href="/bots/${bot.id}/files" data-link>${icon('folder')}Files</a>
+      </div>
+    </div>`;
+
   const renderLines = () => {
     const visible = filter ? lines.filter(l => l.toLowerCase().includes(filter.toLowerCase())) : lines;
-    body.innerHTML = visible.length ? visible.slice(-MAX).map(escLine).join('') : `<span class="faint">${filter ? 'No lines match the filter.' : 'Waiting for output…'}</span>`;
+    body.innerHTML = visible.length ? visible.slice(-MAX).map(escLine).join('') : (filter ? '<span class="faint">No lines match the filter.</span>' : emptyConsole());
     if (scrollToggle.checked) body.scrollTop = body.scrollHeight;
   };
 
@@ -421,18 +488,25 @@ async function consoleTab(host, bot, ctx, refresh) {
   cmdInput.onfocus = () => { scrollToggle.checked = false; };
 
   const socket = consoleSocket(bot.id, {
-    onOpen: () => setLive(true, 'live'),
+    onOpen: () => setLive(true, 'live', 'live'),
     onClose: () => setLive(false, 'reconnecting…'),
     onMessage: (msg) => {
       if (msg.type === 'ready') {
-        setLive(true, 'live');
-        if (msg.nodeState !== 'online') setLive(false, 'node offline');
+        if (msg.nodeState !== 'online') setLive(false, 'node offline', 'error');
+        else if (['running', 'starting'].includes(msg.bot.status)) setLive(true, 'live', 'live');
+        else setLive(false, msg.bot.status === 'crashed' ? 'crashed' : 'idle');
+        renderLines();
       } else if (msg.type === 'history') {
         if (msg.lines && msg.lines.length) { lines.length = 0; msg.lines.forEach(l => lines.push(l)); renderLines(); }
       } else if (msg.type === 'log') {
         push(msg.chunk);
       } else if (msg.type === 'status') {
-        setLive(Boolean(msg.connected), msg.connected ? 'live' : (msg.reason || 'disconnected'));
+        if (msg.connected) setLive(true, 'live', 'live');
+        else if (msg.idle || /ended|paused|not running/i.test(msg.reason || '')) {
+          const text = msg.reason && !/ended|paused/i.test(msg.reason) ? msg.reason : 'idle';
+          setLive(false, text);
+        }
+        else setLive(false, msg.reason || 'disconnected', 'error');
         if (msg.botStatus) refresh();
       } else if (msg.type === 'command:result') {
         if (msg.ok) {
@@ -443,17 +517,18 @@ async function consoleTab(host, bot, ctx, refresh) {
           toast(msg.error, 'error');
         }
       } else if (msg.type === 'error') {
-        setLive(false, msg.error);
+        setLive(false, msg.error, 'error');
       }
     },
   });
 
+  renderLines();
   host.querySelector('#c-start').onclick = () => runAction('start');
   host.querySelector('#c-restart').onclick = () => runAction('restart');
   host.querySelector('#c-stop').onclick = () => runAction('stop');
   async function runAction(action) {
-    try { await api(`/bots/${bot.id}/actions/${action}`, { method: 'POST' }); toast(`${action} requested.`, 'success'); refresh(); }
-    catch (e) { toast(e.message, 'error'); }
+    try { await api(`/bots/${bot.id}/actions/${action}`, { method: 'POST' }); toast(`${action} requested.`, 'success'); refresh({ headOnly: true }); }
+    catch (e) { toast(e.message, 'error'); refresh({ headOnly: true }); }
   }
 
   return () => socket.close();
@@ -760,7 +835,9 @@ async function deploymentTab(host, bot, ctx) {
         <div class="card">
           <div class="card-head"><h2>Deployment history</h2><span class="sub">${deploys.length} runs</span>
             <div class="right">
-              ${gh.repoUrl ? `<button class="btn sm primary" id="deploy-now">${icon('rocket')}Deploy ${esc(gh.branch || 'main')}</button>` : ''}
+              ${gh.repoUrl
+                ? `<button class="btn sm primary" id="deploy-now">${icon('rocket')}Deploy ${esc(gh.branch || 'main')}</button>`
+                : `<button class="btn sm primary" id="deploy-files">${icon('rocket')}Deploy current files</button>`}
               <button class="btn sm" id="deploy-zip">${icon('upload')}Upload ZIP</button>
               <input type="file" id="zip-input" accept=".zip" hidden>
             </div>
@@ -845,6 +922,15 @@ async function deploymentTab(host, bot, ctx) {
       setTimeout(() => location.reload(), 1200);
     } catch (e) { toast(e.message, 'error'); }
   };
+
+  host.querySelector('#deploy-files')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget; btn.disabled = true;
+    try {
+      const res = await api(`/bots/${bot.id}/deploy`, { method: 'POST' });
+      toast(`Deployment #${res.deploymentId} started.`, 'success');
+      setTimeout(() => ctx.navigate(`/bots/${bot.id}/deployments`), 600);
+    } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
+  });
 
   host.querySelector('#deploy-now')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget; btn.disabled = true;
