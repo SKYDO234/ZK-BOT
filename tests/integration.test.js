@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 const WebSocket = require('ws');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -232,6 +233,24 @@ test('users cannot access another user\'s bot', async () => {
   assert.strictEqual(del.status, 404);
 });
 
+test('starting or deploying an empty workspace fails with an actionable error', async () => {
+  const start = await api(`/bots/${state.botId}/actions/start`, { token: state.userToken, method: 'POST' });
+  assert.strictEqual(start.status, 400, JSON.stringify(start.data));
+  assert.match(start.data.error, /workspace is empty/i);
+  const afterStart = await api(`/bots/${state.botId}`, { token: state.userToken });
+  assert.strictEqual(afterStart.data.bot.status, 'error');
+  assert.match(afterStart.data.bot.lastError, /workspace is empty/i, 'the reason is shown on the bot');
+
+  const deploy = await api(`/bots/${state.botId}/deploy`, { token: state.userToken, method: 'POST' });
+  assert.strictEqual(deploy.status, 202, JSON.stringify(deploy.data));
+  const failed = await waitFor(async () => {
+    const res = await api(`/bots/${state.botId}/deployments`, { token: state.userToken });
+    const dep = res.data.deployments[0];
+    return dep && dep.status === 'failed' ? dep : null;
+  }, { label: 'deployment failure for empty workspace', timeout: 20000 });
+  assert.match(failed.error, /workspace is empty/i);
+});
+
 test('bot files are written, deployed and the container reaches running', async () => {
   const source = `
 const http = require('http');
@@ -258,6 +277,44 @@ setTimeout(() => process.exit(0), 90000);
   const deps = await api(`/bots/${state.botId}/deployments`, { token: state.userToken });
   const dep = deps.data.deployments.find(d => d.id === state.deploymentId);
   assert.strictEqual(dep.status, 'success', JSON.stringify(dep));
+});
+
+test('ZIP deploys flatten a single top-level folder and auto-detect startup', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkzip-'));
+  fs.mkdirSync(path.join(dir, 'my-project'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'my-project', 'index.js'), "console.log('zip deploy works');setInterval(()=>{},1000);");
+  execFileSync('zip', ['-qr', path.join(dir, 'project.zip'), 'my-project'], { cwd: dir });
+
+  const created = await api('/bots', { token: state.userToken, method: 'POST', body: {
+    name: 'zipper', runtime: 'nodejs', runtimeVersion: '20', sourceType: 'zip', cpu: 20, ram: 128, disk: 128,
+  } });
+  assert.strictEqual(created.status, 201, JSON.stringify(created.data));
+  const id = created.data.bot.id;
+  state.botIds.push(id);
+
+  const upload = await fetch(`${BASE}/api/bots/${id}/deploy/archive`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${state.userToken}`, 'Content-Type': 'application/zip' },
+    body: fs.readFileSync(path.join(dir, 'project.zip')),
+  });
+  assert.strictEqual(upload.status, 202, await upload.text());
+
+  await waitFor(async () => (await api(`/bots/${id}`, { token: state.userToken })).data.bot.status === 'running',
+    { label: 'zip bot running', timeout: 30000 });
+  const detail = await api(`/bots/${id}`, { token: state.userToken });
+  assert.strictEqual(detail.data.bot.startupCommand, 'node index.js', 'startup detected at the flattened root');
+  assert.ok(!detail.data.workspace.empty, 'workspace has files');
+
+  const files = await api(`/bots/${id}/files`, { token: state.userToken });
+  assert.ok(files.data.entries.some(e => e.name === 'index.js'), 'index.js sits at the workspace root');
+
+  const logs = await waitFor(async () => {
+    const res = await api(`/bots/${id}/logs?tail=200`, { token: state.userToken });
+    const text = [...(res.data.persisted || []), res.data.live || ''].join('\n');
+    return text.includes('zip deploy works') ? text : null;
+  }, { label: 'zip bot logs', timeout: 20000 });
+  assert.match(logs, /zip deploy works/);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('environment variables reach the bot process and appear in logs', async () => {
@@ -473,6 +530,35 @@ test('schedules run restart and backup actions on demand', async () => {
     assert.strictEqual(del.status, 200);
   }
   await api(`/bots/${state.botId}/backups/${backupId}`, { token: state.userToken, method: 'DELETE' });
+});
+
+test('crash loops are paused with an explanation instead of restarting forever', async () => {
+  const created = await api('/bots', { token: state.userToken, method: 'POST', body: {
+    name: 'crashy', runtime: 'nodejs', runtimeVersion: '20', sourceType: 'files',
+    startupCommand: 'node index.js', cpu: 20, ram: 128, disk: 128, autoRestart: true,
+  } });
+  assert.strictEqual(created.status, 201, JSON.stringify(created.data));
+  const id = created.data.bot.id;
+  state.botIds.push(id);
+  const write = await api(`/bots/${id}/files/content`, {
+    token: state.userToken, method: 'PUT', body: { path: 'index.js', content: "console.error('fatal boom'); process.exit(1);" },
+  });
+  assert.strictEqual(write.status, 200);
+  const deploy = await api(`/bots/${id}/deploy`, { token: state.userToken, method: 'POST' });
+  assert.strictEqual(deploy.status, 202);
+
+  const bot = await waitFor(async () => {
+    const res = await api(`/bots/${id}`, { token: state.userToken });
+    return res.data.bot.status === 'error' && /crash loop/i.test(res.data.bot.lastError || '') ? res.data.bot : null;
+  }, { label: 'crash loop detection', timeout: 70000, interval: 500 });
+  assert.ok(bot.crashCount >= 2, 'the crash count reflects the exits');
+  assert.match(bot.lastError, /automatic restart was paused/i);
+
+  const logs = await api(`/bots/${id}/logs?tail=500`, { token: state.userToken });
+  assert.ok([...(logs.data.persisted || [])].join('\n').includes('fatal boom'), 'crash output is persisted without an open console');
+
+  const kill = await api(`/bots/${id}/actions/kill`, { token: state.userToken, method: 'POST' });
+  assert.strictEqual(kill.status, 200);
 });
 
 test('backend and panels survive a restart with state intact', async () => {

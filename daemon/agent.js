@@ -167,6 +167,52 @@ class NodeAgent {
     return file;
   }
 
+  /**
+   * A workspace must contain real files and a startup command that points at an
+   * existing entrypoint. Starting an empty/mismatched workspace produces the
+   * classic "Cannot find module /app/index.js" crash loop, so refuse it up front
+   * with an actionable message.
+   */
+  validateWorkspace(bot) {
+    const workdir = this.workdir(bot.id);
+    let entries = [];
+    try { entries = fs.readdirSync(workdir, { withFileTypes: true }); } catch (_) { entries = []; }
+    const ignored = new Set(['.zkbot.env', '.zkbot.pid', '.zkbot-data', '.DS_Store', '__MACOSX']);
+    const files = entries.filter(e => !ignored.has(e.name));
+    if (!files.length) {
+      const err = new Error('The bot workspace is empty. Upload a ZIP archive or deploy from GitHub before starting it.');
+      err.code = 'EMPTY_WORKSPACE';
+      throw err;
+    }
+    let startup = String(bot.startup_command || '').trim();
+    if (!startup || startup === 'auto' || startup === 'auto-detect') {
+      startup = this.detectStartup(workdir, bot.runtime).command;
+    }
+    const parts = startup.split(/\s+/).filter(Boolean);
+    const bin = path.basename(parts[0] || '');
+    const target = parts[1] && !parts[1].startsWith('-') ? parts[1] : null;
+    if (['node', 'nodejs'].includes(bin) && target) {
+      if (!fs.existsSync(path.join(workdir, target))) {
+        const err = new Error(`The startup command "${startup}" points to "${target}", but that file is not in the workspace. Upload your bot files, fix the startup command, or redeploy.`);
+        err.code = 'STARTUP_MISSING';
+        throw err;
+      }
+    }
+    if (['python', 'python3'].includes(bin) && target) {
+      if (!fs.existsSync(path.join(workdir, target))) {
+        const err = new Error(`The startup command "${startup}" points to "${target}", but that file is not in the workspace. Upload your bot files, fix the startup command, or redeploy.`);
+        err.code = 'STARTUP_MISSING';
+        throw err;
+      }
+    }
+    if (bin === 'npm' && !fs.existsSync(path.join(workdir, 'package.json'))) {
+      const err = new Error('The startup command uses npm, but the workspace has no package.json. Upload the full project or set a different startup command.');
+      err.code = 'STARTUP_MISSING';
+      throw err;
+    }
+    return { startup, fileCount: files.length };
+  }
+
   async imageExists(image) {
     const { code } = await exec('docker', ['image', 'inspect', image], { ignoreError: true, timeout: 20000 });
     return code === 0;
@@ -182,6 +228,10 @@ class NodeAgent {
     }
     await this.ensureWorkdir(bot.id);
     this.writeEnvFile(bot.id, env || {});
+    const ready = this.validateWorkspace(bot);
+    if (!bot.startup_command || ['auto', 'auto-detect'].includes(String(bot.startup_command).trim())) {
+      bot.startup_command = ready.startup;
+    }
     const image = imageFor(bot.runtime, bot.runtime_version);
     if (!(await this.imageExists(image))) {
       this.log(`Pulling image ${image} for bot ${bot.id}`);
@@ -194,9 +244,10 @@ class NodeAgent {
   }
 
   async createAndStart({ bot, image }) {
+    const ready = this.validateWorkspace(bot);
     await this.remove(bot.id);
     const workdir = this.workdir(bot.id);
-    const startup = String(bot.startup_command || '').trim() || (bot.runtime === 'python' ? 'python main.py' : 'node index.js');
+    const startup = String(bot.startup_command || '').trim() || ready.startup;
     const mem = Math.max(64, Number(bot.ram_limit) || 256);
     const cpus = Math.min(4, Math.max(0.1, (Number(bot.cpu_limit) || 50) / 100));
     const args = [
@@ -235,13 +286,10 @@ class NodeAgent {
     if (!this.dockerAvailable && !(await this.detectDocker())) throw new Error('Docker is not available on this node');
     const info = await this.inspect(bot.id);
     if (info && info.running) return { alreadyRunning: true, ...info };
-    if (!info) {
-      await this.ensureWorkdir(bot.id);
-      return this.createAndStart({ bot, image: imageFor(bot.runtime, bot.runtime_version) });
-    }
-    await exec('docker', ['start', this.name(bot.id)], { timeout: 60000 });
-    this.containers.set(Number(bot.id), { startedAt: Date.now(), workdir: this.workdir(bot.id) });
-    return { started: true };
+    // Recreate rather than `docker start`: startup command, env file and limits
+    // may have changed (or been wrong) since the previous container was made.
+    await this.ensureWorkdir(bot.id);
+    return this.createAndStart({ bot, image: imageFor(bot.runtime, bot.runtime_version) });
   }
 
   async stop({ botId, timeout = 10 }) {
@@ -322,22 +370,73 @@ class NodeAgent {
   }
 
   async logs({ botId, tail = 300 }) {
+    const info = await this.inspect(botId);
+    if (!info) return { logs: '', missing: true };
     const { stdout, stderr } = await exec('docker', ['logs', '--tail', String(tail), this.name(botId)], { timeout: 30000, ignoreError: true, maxBuffer: 8 * 1024 * 1024 });
-    return { logs: `${stdout}${stderr}` };
+    return { logs: `${stdout}${stderr}`, missing: false };
   }
 
-  /** Live log stream (chunk callbacks). Returns a stop function. */
+  /**
+   * Live log stream that follows the bot across container re-creations.
+   * It waits for a container to exist instead of dumping docker CLI errors such
+   * as "No such container" into the user's console, and it re-attaches after an
+   * automatic restart so the terminal keeps working.
+   */
   streamLogs({ botId, tail = 200, onChunk, onEnd }) {
-    const child = require('child_process').spawn('docker', ['logs', '-f', '--tail', String(tail), this.name(botId)], { stdio: ['ignore', 'pipe', 'pipe'] });
-    const push = (b) => { try { onChunk(b.toString()); } catch (_) {} };
-    child.stdout.on('data', push);
-    child.stderr.on('data', push);
-    child.on('close', () => { try { onEnd && onEnd(); } catch (_) {} });
-    child.on('error', () => { try { onEnd && onEnd(); } catch (_) {} });
-    return () => { try { child.kill('SIGTERM'); } catch (_) {} };
+    const { spawn } = require('child_process');
+    let stopped = false;
+    let child = null;
+    let timer = null;
+    const seen = new Set();
+    let waitedForContainer = false;
+    const emit = (b) => { if (!stopped) { try { onChunk(b.toString()); } catch (_) {} } };
+    const finish = (reason) => {
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(timer);
+      try { child && child.kill('SIGTERM'); } catch (_) {}
+      try { onEnd && onEnd(reason); } catch (_) {}
+    };
+    const tick = async () => {
+      if (stopped) return;
+      const info = await this.inspect(botId).catch(() => null);
+      // Wait until the panel creates the container.
+      if (!info) { waitedForContainer = true; timer = setTimeout(tick, 1000); return; }
+      // Follow this container once; after it exits, wait for the replacement.
+      if (seen.has(info.id) && !info.running) { timer = setTimeout(tick, 1200); return; }
+      // A container created while we were waiting (or a replacement after a
+      // restart) is new output: replay its start. An already-running container
+      // is followed from the current position because history was replayed.
+      const followTail = waitedForContainer || seen.size > 0 ? Math.max(tail, 200) : tail;
+      seen.add(info.id);
+      const proc = spawn('docker', ['logs', '-f', '--tail', String(followTail), this.name(botId)], { stdio: ['ignore', 'pipe', 'pipe'] });
+      child = proc;
+      const filter = (b) => {
+        const text = b.toString();
+        if (/No such container|Error response from daemon/i.test(text)) return;
+        emit(text);
+      };
+      proc.stdout.on('data', filter);
+      proc.stderr.on('data', filter);
+      proc.on('error', () => {});
+      proc.on('close', () => {
+        if (stopped) return;
+        timer = setTimeout(tick, 1200);
+      });
+    };
+    tick();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      try { child && child.kill('SIGTERM'); } catch (_) {}
+      try { onEnd && onEnd('stream closed'); } catch (_) {}
+    };
   }
 
   async command({ botId, command }) {
+    const info = await this.inspect(botId);
+    if (!info) throw new Error('This bot has no container yet. Start it first, then run console commands.');
+    if (!info.running) throw new Error('The bot container is not running. Start it before running console commands.');
     const { stdout, stderr, code } = await exec('docker', ['exec', this.name(botId), 'sh', '-c', String(command)], { timeout: 30000, ignoreError: true });
     return { stdout: redact(stdout), stderr: redact(stderr), code };
   }
@@ -509,6 +608,7 @@ class ProcessAgent extends NodeAgent {
     this.adoptRunning();
   }
   pidFile(botId) { return path.join(this.workdir(botId), '.zkbot.pid'); }
+  botLogFile(botId) { return path.join(this.dataDir, '.state', `${botId}.log`); }
   /** Re-adopt bots that survived a daemon restart (detached process groups). */
   adoptRunning() {
     let entries = [];
@@ -524,7 +624,7 @@ class ProcessAgent extends NodeAgent {
         process.kill(pid, 0);
         const cwd = fs.readlinkSync(`/proc/${pid}/cwd`).replace(/\s*\(deleted\)$/, '');
         if (path.resolve(cwd) !== path.resolve(this.workdir(botId))) { fs.rmSync(file, { force: true }); continue; }
-        this.procs.set(botId, { child: { pid }, logs: [], listeners: new Set(), exited: null, startedAt: startedAt || Date.now(), adopted: true });
+        this.procs.set(botId, { child: { pid }, logs: [], listeners: new Set(), exited: null, startedAt: startedAt || Date.now(), adopted: true, logFile: this.botLogFile(botId) });
       } catch (_) { try { fs.rmSync(file, { force: true }); } catch (__) {} }
     }
   }
@@ -537,6 +637,10 @@ class ProcessAgent extends NodeAgent {
   async provision({ bot, env, start = false }) {
     await this.ensureWorkdir(bot.id);
     this.writeEnvFile(bot.id, env || {});
+    const ready = this.validateWorkspace(bot);
+    if (!bot.startup_command || ['auto', 'auto-detect'].includes(String(bot.startup_command).trim())) {
+      bot.startup_command = ready.startup;
+    }
     await this.stop({ botId: bot.id });
     if (start) return this.createAndStart({ bot });
     return { provisioned: true, image: 'host-process (no Docker)', workdir: this.workdir(bot.id) };
@@ -555,24 +659,31 @@ class ProcessAgent extends NodeAgent {
   spawnBot(bot) {
     const workdir = this.workdir(bot.id);
     fs.mkdirSync(workdir, { recursive: true });
-    const startup = String(bot.startup_command || '').trim() || (bot.runtime === 'python' ? 'python main.py' : 'node index.js');
+    const ready = this.validateWorkspace(bot);
+    const startup = String(bot.startup_command || '').trim() || ready.startup;
     // Hard memory limits are only possible in the Docker runtime. In fallback mode the
     // panel monitors usage and stops bots that exceed their limit (see sampleStats).
     const wrapped = `exec ${startup}`;
     const child = require('child_process').spawn('sh', ['-c', wrapped], {
       cwd: workdir, env: this.envFor(bot.id), detached: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const rec = { child, logs: [], listeners: new Set(), exited: null, startedAt: Date.now() };
+    const logFile = this.botLogFile(bot.id);
+    try { fs.mkdirSync(path.dirname(logFile), { recursive: true }); } catch (_) {}
+    let logFd = null;
+    try { logFd = fs.openSync(logFile, 'a'); } catch (_) {}
+    const rec = { child, logs: [], listeners: new Set(), exited: null, startedAt: Date.now(), logFile, logFd };
     const push = (buf) => {
       const text = buf.toString();
       rec.logs.push(text);
       if (rec.logs.length > 800) rec.logs.shift();
+      if (logFd !== null) { try { fs.writeSync(logFd, text); } catch (_) {} }
       for (const fn of rec.listeners) { try { fn(text); } catch (_) {} }
     };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
     child.on('exit', (code, signal) => {
       rec.exited = { code, signal };
+      if (logFd !== null) { try { fs.closeSync(logFd); } catch (_) {} rec.logFd = null; }
       try { fs.rmSync(this.pidFile(bot.id), { force: true }); } catch (_) {}
       for (const fn of rec.listeners) { try { fn(`[process exited code=${code} signal=${signal}]\n`); } catch (_) {} }
     });
@@ -627,20 +738,78 @@ class ProcessAgent extends NodeAgent {
   }
   async logs({ botId, tail = 300 }) {
     const rec = this.procs.get(Number(botId));
-    return { logs: rec ? rec.logs.slice(-tail).join('') : '' };
+    if (!rec) return { logs: '' };
+    const file = rec.logFile || this.botLogFile(botId);
+    try {
+      const st = fs.statSync(file);
+      const start = Math.max(0, st.size - 256 * 1024);
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(st.size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      fs.closeSync(fd);
+      return { logs: buf.toString('utf8').split('\n').slice(-Math.max(1, tail)).join('\n') };
+    } catch (_) {
+      return { logs: rec.logs.slice(-tail).join('') };
+    }
   }
   streamLogs({ botId, tail = 200, onChunk, onEnd }) {
-    const rec = this.procs.get(Number(botId));
-    if (!rec) { setTimeout(() => onEnd && onEnd('process not running'), 50); return () => {}; }
-    const initial = rec.logs.slice(-tail).join('');
-    if (initial) onChunk(initial);
-    const fn = (t) => onChunk(t);
-    rec.listeners.add(fn);
-    const timer = setInterval(() => {
-      if (rec.exited) { rec.listeners.delete(fn); clearInterval(timer); onEnd && onEnd('process exited'); }
-    }, 1500);
-    timer.unref && timer.unref();
-    return () => { rec.listeners.delete(fn); clearInterval(timer); };
+    // Follow the bot across process restarts; wait quietly while it is stopped
+    // instead of ending the stream with an internal message.
+    let stopped = false;
+    let followPos = 0;
+    let followTimer = null;
+    let rec = null;
+    let listener = null;
+    let timer = null;
+    const streamStartedAt = Date.now();
+    const attach = () => {
+      if (stopped) return;
+      const current = this.procs.get(Number(botId));
+      if (!current) { timer = setTimeout(attach, 1000); return; }
+      if (rec === current) { timer = setTimeout(attach, 1000); return; }
+      if (rec && listener) rec.listeners.delete(listener);
+      rec = current;
+      listener = (t) => { if (!stopped) { try { onChunk(t); } catch (_) {} } };
+      rec.listeners.add(listener);
+      if (rec.adopted) {
+        // The process outlived a panel restart: follow its output file instead
+        // of the (now closed) stdio pipes.
+        const file = rec.logFile || this.botLogFile(botId);
+        let size = 0;
+        try { size = fs.statSync(file).size; } catch (_) {}
+        // The panel already delivered persisted history; only follow new bytes.
+        followPos = size;
+        if (followTimer) clearInterval(followTimer);
+        followTimer = setInterval(() => {
+          if (stopped) return;
+          try {
+            const now = fs.statSync(file).size;
+            if (now <= followPos) return;
+            const fd = fs.openSync(file, 'r');
+            const buf = Buffer.alloc(now - followPos);
+            fs.readSync(fd, buf, 0, buf.length, followPos);
+            fs.closeSync(fd);
+            followPos = now;
+            try { onChunk(buf.toString()); } catch (_) {}
+          } catch (_) {}
+        }, 700);
+      } else if (tail > 0 || rec.startedAt >= streamStartedAt - 500) {
+        // Output from a process that started after this stream (deploy/restart)
+        // is new and must be replayed; an already-running process is followed
+        // from now because the panel replayed its history.
+        const initial = rec.logs.slice(-Math.max(tail, 200)).join('');
+        if (initial) { try { onChunk(initial); } catch (_) {} }
+      }
+      timer = setTimeout(attach, 1000);
+    };
+    attach();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      clearInterval(followTimer);
+      if (rec && listener) rec.listeners.delete(listener);
+      try { onEnd && onEnd('stream closed'); } catch (_) {}
+    };
   }
   async command() {
     throw new Error('Console commands require the Docker runtime (this node is using the development process fallback)');

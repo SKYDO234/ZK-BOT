@@ -12,7 +12,7 @@ const { RUNTIMES, parseCron } = require('../bots');
 module.exports = function botRoutes({ db, mw, bots, nodes, notifier }) {
   const r = express.Router();
   const { requireAuth, asyncHandler, str, int, record, writeLimiter } = mw;
-  const uploadDir = path.join(config.root, 'data', 'uploads');
+  const uploadDir = config.uploadsDir;
   fs.mkdirSync(uploadDir, { recursive: true });
 
   r.use(requireAuth);
@@ -82,7 +82,17 @@ module.exports = function botRoutes({ db, mw, bots, nodes, notifier }) {
     if (['running', 'starting'].includes(bot.status) && nodes.getState(bot.node_id) === 'online') {
       try { stats = await nodes.call(bot.node_id, 'stats', { botId: bot.id }, { timeout: 15000 }); } catch (_) {}
     }
+    let workspace = null;
+    if (nodes.getState(bot.node_id) === 'online') {
+      try {
+        const listing = await nodes.call(bot.node_id, 'fs:op', { op: 'list', botId: bot.id, path: '' }, { timeout: 15000 });
+        const ignored = new Set(['.zkbot.env', '.zkbot.pid', '.zkbot.data', '.zkbot-data', '.DS_Store', '__MACOSX']);
+        const files = (listing.entries || []).filter(e => !ignored.has(e.name));
+        workspace = { fileCount: files.length, empty: files.length === 0, hasEnvFile: (listing.entries || []).some(e => e.name === '.zkbot.env') };
+      } catch (_) {}
+    }
     res.json({
+      workspace,
       bot: bots.serialize(bot, { includePrivate: true }),
       stats,
       latestDeployment: latest ? { id: latest.id, status: latest.status, createdAt: latest.created_at, error: latest.error, commit: latest.commit_sha } : null,

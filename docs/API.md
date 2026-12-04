@@ -53,10 +53,10 @@ writes 60 / min / identity. Limits return `429` with `Retry-After`.
 | GET | `/api/dashboard` | Totals, quotas, bots, deployments, notifications, usage series |
 | GET | `/api/bots` | Own bots (`?all=1` for admins) |
 | POST | `/api/bots` | Create; see body below |
-| GET | `/api/bots/:id` | Bot, live stats, latest deployment |
+| GET | `/api/bots/:id` | Bot, live stats, latest deployment, `workspace {fileCount, empty}` |
 | PATCH | `/api/bots/:id` | `{name, startupCommand, cpu, ram, disk, autoRestart, nodeId(admin)}` |
 | DELETE | `/api/bots/:id` | Removes container, workspace, backups |
-| POST | `/api/bots/:id/actions/:action` | `start` \| `stop` \| `restart` \| `kill` |
+| POST | `/api/bots/:id/actions/:action` | `start` \| `stop` \| `restart` \| `kill`. `start` returns 400 `EMPTY_WORKSPACE` (or a startup-file error) instead of launching a container that cannot boot |
 | GET | `/api/bots/:id/stats?hours=1` | `{current, limits, history[], uptime}` |
 | GET | `/api/bots/:id/logs?tail=500&search=` | `{live, persisted[], nodeOnline}` |
 | DELETE | `/api/bots/:id/logs` | Truncate persisted logs |
@@ -88,7 +88,7 @@ Responses never include the GitHub token; `hasGithubToken` is returned instead.
 | Method | Path | Notes |
 |---|---|---|
 | POST | `/api/bots/:id/deploy` | GitHub deploy → `202 {deploymentId}` |
-| POST | `/api/bots/:id/deploy/archive` | Raw ZIP body (up to 512 MB) → `202 {deploymentId}` |
+| POST | `/api/bots/:id/deploy/archive` | Raw ZIP body (up to 512 MB) → `202 {deploymentId}`. A single top-level project folder is flattened into the workspace root |
 | GET | `/api/bots/:id/deployments?limit=25` | History |
 | GET | `/api/bots/:id/deployments/:depId` | Full record including log |
 | POST | `/api/bots/:id/deployments/:depId/rollback` | Restore snapshot and restart |

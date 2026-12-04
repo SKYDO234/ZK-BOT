@@ -111,7 +111,7 @@ class RealtimeHub {
   }
 
   /* --------------------------------------------------------- console -- */
-  onConsoleSocket(ws, user, url) {
+  async onConsoleSocket(ws, user, url) {
     const botId = Number(url.searchParams.get('botId'));
     const bot = one(this.db, 'SELECT * FROM bots WHERE id=?', [botId]);
     if (!bot || (user.role !== 'admin' && bot.user_id !== user.id)) {
@@ -133,12 +133,17 @@ class RealtimeHub {
       nodeState,
       serverTime: Date.now(),
     });
-    // Resync: replay the persisted tail so the terminal is never empty or spinning.
-    const persisted = this.bots.bufferLogs(botId, 300);
-    sendSafe(ws, { type: 'history', lines: persisted });
-
-    if (nodeState === 'online') this.startStream(botId, bot.node_id);
-    else sendSafe(ws, { type: 'status', connected: false, reason: 'Node offline — console will reconnect automatically when the node returns.' });
+    // Resync: pull the container tail into the persisted log first, then replay
+    // it once. The stream itself starts at the current position (tail 0), so the
+    // terminal never shows the same startup lines twice.
+    if (nodeState === 'online') {
+      await this.bots.captureNodeLogs(bot, { tail: 200 }).catch(() => {});
+      sendSafe(ws, { type: 'history', lines: this.bots.bufferLogs(botId, 300) });
+      this.startStream(botId, bot.node_id, { tail: 0 });
+    } else {
+      sendSafe(ws, { type: 'history', lines: this.bots.bufferLogs(botId, 300) });
+      sendSafe(ws, { type: 'status', connected: false, reason: 'Node offline — console will reconnect automatically when the node returns.' });
+    }
 
     ws.on('message', async (raw) => {
       let msg;
@@ -150,7 +155,7 @@ class RealtimeHub {
         if (fresh) {
           const state = this.nodes.getState(fresh.node_id);
           sendSafe(ws, { type: 'status', connected: state === 'online', botStatus: fresh.status, nodeState: state });
-          if (state === 'online') this.startStream(botId, fresh.node_id);
+          if (state === 'online') this.startStream(botId, fresh.node_id, { tail: 0 });
         }
         return;
       }
@@ -180,14 +185,14 @@ class RealtimeHub {
     ws.on('error', cleanup);
   }
 
-  startStream(botId, nodeId) {
+  startStream(botId, nodeId, { tail = 0 } = {}) {
     const existing = this.streamers.get(botId);
     if (existing && existing.nodeId === nodeId) return;
     if (existing) this.stopStream(botId);
     const bot = one(this.db, 'SELECT * FROM bots WHERE id=?', [botId]);
     if (!bot) return;
     const session = this.nodes.streamLogs(nodeId, botId, {
-      tail: 120,
+      tail,
       onChunk: (chunk) => {
         const stamped = this.bots.recordOutput(botId, chunk);
         this.sendToConsole(botId, { type: 'log', chunk: stamped });
@@ -198,7 +203,11 @@ class RealtimeHub {
         const live = this.sessions.get(botId);
         if (live && live.size) {
           const state = this.nodes.getState(nodeId);
-          this.sendToConsole(botId, { type: 'status', connected: false, reason: reason || (state !== 'online' ? 'Node offline' : 'Log stream ended') });
+          const offline = state !== 'online';
+          this.sendToConsole(botId, {
+            type: 'status', connected: false, idle: !offline,
+            reason: reason || (offline ? 'Node offline' : 'stream paused'),
+          });
         }
       },
     });
@@ -221,7 +230,18 @@ class RealtimeHub {
   relayLogEnd(botId) {
     const id = Number(botId);
     this.streamers.delete(id);
-    this.sendToConsole(id, { type: 'status', connected: false, reason: 'Log stream ended' });
+    this.sendToConsole(id, { type: 'status', connected: false, idle: true, reason: 'stream paused' });
+  }
+
+  /** Push a lifecycle status into an open terminal (idle / live / crashed). */
+  consoleStatus(botId, status) {
+    const id = Number(botId);
+    if (status === 'running') return this.sendToConsole(id, { type: 'status', connected: true, reason: 'live' });
+    const idleReasons = { stopped: 'stopped', error: 'needs attention', crashed: 'crashed', starting: 'starting', unknown: 'node unreachable' };
+    this.sendToConsole(id, {
+      type: 'status', connected: false, idle: status !== 'unknown',
+      reason: idleReasons[status] || status,
+    });
   }
 
   sendToConsole(botId, payload) {
@@ -238,6 +258,11 @@ class RealtimeHub {
     const bot = one(this.db, 'SELECT * FROM bots WHERE id=?', [Number(botId)]);
     if (!bot) return;
     if (this.nodes.getState(bot.node_id) !== 'online') return;
+    const current = this.streamers.get(Number(botId));
+    // The daemon stream now survives container re-creation, so an existing
+    // streamer for the same node is reused instead of being torn down on every
+    // status transition (which used to spam "No such container" errors).
+    if (current && Number(current.nodeId) === Number(bot.node_id)) return;
     this.stopStream(Number(botId));
     this.startStream(Number(botId), bot.node_id);
   }

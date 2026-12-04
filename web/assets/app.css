@@ -375,13 +375,14 @@ input:disabled, select:disabled { opacity: .55; cursor: not-allowed; }
 .split-item { display: flex; align-items: center; gap: 12px; padding: 11px 16px; border-bottom: 1px solid var(--border); }
 .split-item:last-child { border-bottom: 0; }
 .dot-lg { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.mobile-only { display: none !important; }
 @media (max-width: 1100px) {
   .grid.cols-4 { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .console-grid, .grid.side { grid-template-columns: minmax(0,1fr); }
   .auth { grid-template-columns: 1fr; }
   .auth-side { display: none; }
 }
-@media (max-width: 860px) {
+@media (max-width: 960px) {
   :root { --sidebar: 0px; }
   .shell { grid-template-columns: 1fr; }
   .sidebar { position: fixed; left: 0; top: 0; width: 236px; transform: translateX(-100%); transition: transform .18s ease; }
@@ -394,5 +395,20 @@ input:disabled, select:disabled { opacity: .55; cursor: not-allowed; }
   .file-row { grid-template-columns: 20px minmax(0,1fr) 90px; }
   .file-row .size, .file-row .when { display: none; }
 }
-.mobile-only { display: none !important; }
+/* bot page: error surface + console empty state */
+.bot-alert { margin: 0 0 14px; align-items: flex-start; }
+.bot-alert .grow { min-width: 0; }
+.bot-alert-msg { margin-top: 2px; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; font-family: var(--mono, ui-monospace, monospace); }
+.bot-alert-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.bot-meta .text-danger { color: var(--red); }
+.terminal-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 220px; text-align: center; padding: 24px; color: var(--faint); }
+.terminal-empty > svg { width: 22px; height: 22px; margin-bottom: 4px; opacity: .8; }
+.terminal-empty b { color: var(--text-dim); font-weight: 500; font-size: 12.5px; }
+.terminal-empty p { max-width: 320px; margin: 0; font-size: 12px; line-height: 1.55; }
+.terminal-empty .actions { display: flex; gap: 6px; margin-top: 10px; }
+@media (max-width: 960px) {
+  .toasts { right: 10px; left: 10px; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); max-width: none; }
+  .page-head { flex-wrap: wrap; gap: 10px; }
+  .page-actions { width: 100%; }
+}
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

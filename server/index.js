@@ -102,8 +102,9 @@ nodes.onEvent = (type, data) => {
 };
 bots.onEvent = (type, data) => {
   hub.broadcastPanel(type, data);
-  if (type === 'bot:status' && data.botId && ['running', 'starting'].includes(data.status)) {
-    hub.resumeStreamForBot(data.botId);
+  if (type === 'bot:status' && data.botId) {
+    if (['running', 'starting'].includes(data.status)) hub.resumeStreamForBot(data.botId);
+    hub.consoleStatus(data.botId, data.status);
   }
   if (type === 'deployment:log' && data.deploymentId) {
     // deployment log lines also carry botId — panel subscribers filter on it
