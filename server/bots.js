@@ -61,6 +61,7 @@ class BotService {
     this.consoleBuffers = new Map();  // botId -> [{t, line}]
     this.restartState = new Map();
     this.crashHistory = new Map();    // botId -> [crash timestamps]
+    this.lastLogCapture = new Map();  // botId -> last periodic tail capture
     this.loopTimers = [];
     this.logDir = path.join(config.logsDir, 'bots');
     this.snapshotDir = path.join(config.root, 'data', 'snapshots');
@@ -367,6 +368,12 @@ class BotService {
           this.appendLog(bot.id, `[zk] container is running (${info.id})`);
         }
         this.restartState.delete(bot.id);
+        // Keep a running bot's output in the persisted log even when nobody has
+        // the console open (panel restarts, later debugging, exports).
+        if (Date.now() - (this.lastLogCapture.get(bot.id) || 0) > 45000) {
+          this.lastLogCapture.set(bot.id, Date.now());
+          this.captureNodeLogs(bot, { tail: 200 }).catch(() => {});
+        }
         const started = info.startedAt ? new Date(info.startedAt).getTime() : Date.now();
         const up = Math.max(0, Math.floor((Date.now() - started) / 1000));
         run(this.db, 'UPDATE bots SET uptime_seconds=? WHERE id=?', [up, bot.id]);
@@ -530,9 +537,23 @@ class BotService {
       const res = await this.nodes.call(bot.node_id, 'logs', { botId: bot.id, tail }, { timeout: 15000 });
       const text = String((res && res.logs) || '').replace(/\r/g, '');
       if (!text.trim()) return;
-      const seen = new Set((this.consoleBuffers.get(bot.id) || []).map(l => l.replace(/^\[[^\]]+\]\s?/, '')));
-      const fresh = text.split('\n').filter(Boolean).filter(l => !seen.has(l));
-      for (const line of fresh.slice(-tail)) this.appendLog(bot.id, line);
+      // The tail overlaps whatever is already buffered. Skip the contiguous
+      // overlap (not every repeated line) so periodic captures append only new
+      // output while still keeping genuinely repeated log lines.
+      const strip = (l) => l.replace(/^\[[^\]]+\]\s?/, '');
+      const existing = (this.consoleBuffers.get(bot.id) || []).map(strip)
+        .filter(l => l && !l.startsWith('[zk]'));
+      const incoming = text.split('\n').map(l => l.trimEnd()).filter(Boolean);
+      let overlap = 0;
+      const max = Math.min(existing.length, incoming.length, 400);
+      for (let n = max; n > 0; n--) {
+        let match = true;
+        for (let i = 0; i < n; i++) {
+          if (existing[existing.length - n + i] !== incoming[i]) { match = false; break; }
+        }
+        if (match) { overlap = n; break; }
+      }
+      for (const line of incoming.slice(overlap).slice(-tail)) this.appendLog(bot.id, line);
     } catch (_) { /* best effort */ }
   }
 
@@ -819,6 +840,7 @@ class BotService {
     await fsp.rm(snaps, { recursive: true, force: true }).catch(() => {});
     run(this.db, 'DELETE FROM bots WHERE id=?', [bot.id]);
     this.consoleBuffers.delete(bot.id);
+    this.lastLogCapture.delete(bot.id);
     try { fs.rmSync(path.join(this.logDir, `${bot.id}.log`), { force: true }); } catch (_) {}
     this.emit('bot:deleted', { botId: bot.id });
     return { ok: true };
