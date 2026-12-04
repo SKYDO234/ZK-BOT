@@ -252,7 +252,7 @@ class NodeService {
 
   /** Cached tarball of the daemon sources, served to installing nodes. */
   daemonBundle() {
-    const dir = path.join(config.root, 'data', 'cache');
+    const dir = config.cacheDir;
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'zknode-daemon.tar.gz');
     const src = path.join(config.root, 'daemon');

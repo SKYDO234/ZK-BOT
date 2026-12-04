@@ -603,6 +603,7 @@ class ProcessAgent extends NodeAgent {
     this.adoptRunning();
   }
   pidFile(botId) { return path.join(this.workdir(botId), '.zkbot.pid'); }
+  botLogFile(botId) { return path.join(this.dataDir, '.state', `${botId}.log`); }
   /** Re-adopt bots that survived a daemon restart (detached process groups). */
   adoptRunning() {
     let entries = [];
@@ -618,7 +619,7 @@ class ProcessAgent extends NodeAgent {
         process.kill(pid, 0);
         const cwd = fs.readlinkSync(`/proc/${pid}/cwd`).replace(/\s*\(deleted\)$/, '');
         if (path.resolve(cwd) !== path.resolve(this.workdir(botId))) { fs.rmSync(file, { force: true }); continue; }
-        this.procs.set(botId, { child: { pid }, logs: [], listeners: new Set(), exited: null, startedAt: startedAt || Date.now(), adopted: true });
+        this.procs.set(botId, { child: { pid }, logs: [], listeners: new Set(), exited: null, startedAt: startedAt || Date.now(), adopted: true, logFile: this.botLogFile(botId) });
       } catch (_) { try { fs.rmSync(file, { force: true }); } catch (__) {} }
     }
   }
@@ -661,17 +662,23 @@ class ProcessAgent extends NodeAgent {
     const child = require('child_process').spawn('sh', ['-c', wrapped], {
       cwd: workdir, env: this.envFor(bot.id), detached: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const rec = { child, logs: [], listeners: new Set(), exited: null, startedAt: Date.now() };
+    const logFile = this.botLogFile(bot.id);
+    try { fs.mkdirSync(path.dirname(logFile), { recursive: true }); } catch (_) {}
+    let logFd = null;
+    try { logFd = fs.openSync(logFile, 'a'); } catch (_) {}
+    const rec = { child, logs: [], listeners: new Set(), exited: null, startedAt: Date.now(), logFile, logFd };
     const push = (buf) => {
       const text = buf.toString();
       rec.logs.push(text);
       if (rec.logs.length > 800) rec.logs.shift();
+      if (logFd !== null) { try { fs.writeSync(logFd, text); } catch (_) {} }
       for (const fn of rec.listeners) { try { fn(text); } catch (_) {} }
     };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
     child.on('exit', (code, signal) => {
       rec.exited = { code, signal };
+      if (logFd !== null) { try { fs.closeSync(logFd); } catch (_) {} rec.logFd = null; }
       try { fs.rmSync(this.pidFile(bot.id), { force: true }); } catch (_) {}
       for (const fn of rec.listeners) { try { fn(`[process exited code=${code} signal=${signal}]\n`); } catch (_) {} }
     });
@@ -726,12 +733,26 @@ class ProcessAgent extends NodeAgent {
   }
   async logs({ botId, tail = 300 }) {
     const rec = this.procs.get(Number(botId));
-    return { logs: rec ? rec.logs.slice(-tail).join('') : '' };
+    if (!rec) return { logs: '' };
+    const file = rec.logFile || this.botLogFile(botId);
+    try {
+      const st = fs.statSync(file);
+      const start = Math.max(0, st.size - 256 * 1024);
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(st.size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      fs.closeSync(fd);
+      return { logs: buf.toString('utf8').split('\n').slice(-Math.max(1, tail)).join('\n') };
+    } catch (_) {
+      return { logs: rec.logs.slice(-tail).join('') };
+    }
   }
   streamLogs({ botId, tail = 200, onChunk, onEnd }) {
     // Follow the bot across process restarts; wait quietly while it is stopped
     // instead of ending the stream with an internal message.
     let stopped = false;
+    let followPos = 0;
+    let followTimer = null;
     let rec = null;
     let listener = null;
     let timer = null;
@@ -744,14 +765,48 @@ class ProcessAgent extends NodeAgent {
       rec = current;
       listener = (t) => { if (!stopped) { try { onChunk(t); } catch (_) {} } };
       rec.listeners.add(listener);
-      const initial = rec.logs.slice(-tail).join('');
-      if (initial) { try { onChunk(initial); } catch (_) {} }
+      if (rec.adopted) {
+        // The process outlived a panel restart: follow its output file instead
+        // of the (now closed) stdio pipes.
+        const file = rec.logFile || this.botLogFile(botId);
+        let size = 0;
+        try { size = fs.statSync(file).size; } catch (_) {}
+        if (size > 0) {
+          try {
+            const start = Math.max(0, size - 16 * 1024);
+            const fd = fs.openSync(file, 'r');
+            const buf = Buffer.alloc(size - start);
+            fs.readSync(fd, buf, 0, buf.length, start);
+            fs.closeSync(fd);
+            onChunk(buf.toString());
+          } catch (_) {}
+        }
+        followPos = size;
+        if (followTimer) clearInterval(followTimer);
+        followTimer = setInterval(() => {
+          if (stopped) return;
+          try {
+            const now = fs.statSync(file).size;
+            if (now <= followPos) return;
+            const fd = fs.openSync(file, 'r');
+            const buf = Buffer.alloc(now - followPos);
+            fs.readSync(fd, buf, 0, buf.length, followPos);
+            fs.closeSync(fd);
+            followPos = now;
+            try { onChunk(buf.toString()); } catch (_) {}
+          } catch (_) {}
+        }, 700);
+      } else {
+        const initial = rec.logs.slice(-tail).join('');
+        if (initial) { try { onChunk(initial); } catch (_) {} }
+      }
       timer = setTimeout(attach, 1000);
     };
     attach();
     return () => {
       stopped = true;
       clearTimeout(timer);
+      clearInterval(followTimer);
       if (rec && listener) rec.listeners.delete(listener);
       try { onEnd && onEnd('stream closed'); } catch (_) {}
     };

@@ -12,7 +12,7 @@ const { RUNTIMES, parseCron } = require('../bots');
 module.exports = function botRoutes({ db, mw, bots, nodes, notifier }) {
   const r = express.Router();
   const { requireAuth, asyncHandler, str, int, record, writeLimiter } = mw;
-  const uploadDir = path.join(config.root, 'data', 'uploads');
+  const uploadDir = config.uploadsDir;
   fs.mkdirSync(uploadDir, { recursive: true });
 
   r.use(requireAuth);

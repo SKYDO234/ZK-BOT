@@ -5,7 +5,7 @@ const crypto = require('crypto');
 
 const { hashPassword, verifyPassword, signJwt, verifyJwt, generateToken, hashToken } = require('../server/auth');
 const { parseCron, cronMatches, BotService, RUNTIMES } = require('../server/bots');
-const { safeJoin, redact, imageFor, NodeAgent } = require('../daemon/agent');
+const { safeJoin, redact, imageFor, NodeAgent, ProcessAgent } = require('../daemon/agent');
 const { passwordProblem } = require('../server/routes/auth');
 const { openDatabase, ensureLocalNode, one, setSetting, getSetting } = require('../server/db');
 const fs = require('fs');
@@ -132,5 +132,30 @@ test('workspace validation blocks empty and mismatched startups', () => {
     /no package.json/i
   );
 
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('process fallback keeps bot output across a panel restart', { skip: process.platform !== 'linux' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkproc-'));
+  const bot = { id: 11, runtime: 'nodejs', startup_command: 'node index.js' };
+  fs.mkdirSync(path.join(dir, String(bot.id)), { recursive: true });
+  fs.writeFileSync(path.join(dir, String(bot.id), 'index.js'),
+    "console.log('adopt me');setInterval(()=>console.log('adopted tick'),150);");
+  const agent = new ProcessAgent({ dataDir: dir, log: () => {} });
+  agent.spawnBot(bot);
+  await new Promise(r => setTimeout(r, 600));
+  assert.match((await agent.logs({ botId: bot.id, tail: 50 })).logs, /adopt me/);
+
+  const restarted = new ProcessAgent({ dataDir: dir, log: () => {} });
+  const info = await restarted.inspect(bot.id);
+  assert.ok(info && info.running, 'running process is re-adopted after a panel restart');
+  assert.match((await restarted.logs({ botId: bot.id, tail: 50 })).logs, /adopt me/);
+
+  const chunks = [];
+  const stop = restarted.streamLogs({ botId: bot.id, onChunk: t => chunks.push(t) });
+  await new Promise(r => setTimeout(r, 700));
+  stop();
+  assert.match(chunks.join(''), /adopted tick/, 'live stream follows the adopted process log file');
+  await restarted.kill({ botId: bot.id });
   fs.rmSync(dir, { recursive: true, force: true });
 });

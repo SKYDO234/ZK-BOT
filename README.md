@@ -88,8 +88,10 @@ supports filtering, search, clear, download and `docker exec` commands (admin-to
 | `PORT` | `3000` | HTTP port |
 | `HOST` | `0.0.0.0` | Bind address |
 | `JWT_SECRET` | generated | HS256 signing key — set a long random value in production |
-| `DATABASE_PATH` | `./data/zkbot.db` | SQLite file |
+| `DATA_ROOT` | `./data` | Parent of the database, workspaces, logs, backups and snapshots |
+| `DATABASE_PATH` | `./data/zkbot.db` | SQLite file (its directory becomes the data root when set alone) |
 | `DATA_DIR` | `./data/bots` | Bot workspaces |
+| `LOGS_DIR` / `BACKUPS_DIR` | `<DATA_ROOT>/logs` / `<DATA_ROOT>/backups` | Override log and backup locations |
 | `RUNTIME_MODE` | `auto` | `auto` \| `docker` (fail hard if missing) \| `local` (process fallback) |
 | `PANEL_URL` | empty | Public URL used in node install commands; derived from the request when empty |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / generated | First-run credentials only |

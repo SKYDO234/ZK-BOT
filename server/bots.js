@@ -64,7 +64,7 @@ class BotService {
     this.lastLogCapture = new Map();  // botId -> last periodic tail capture
     this.loopTimers = [];
     this.logDir = path.join(config.logsDir, 'bots');
-    this.snapshotDir = path.join(config.root, 'data', 'snapshots');
+    this.snapshotDir = config.snapshotsDir;
     fs.mkdirSync(this.logDir, { recursive: true });
     fs.mkdirSync(this.snapshotDir, { recursive: true });
     fs.mkdirSync(config.backupsDir, { recursive: true });
